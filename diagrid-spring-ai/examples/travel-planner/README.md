@@ -347,7 +347,7 @@ means the last one wins.
 
 ```
 travel-planner/
-├── pom.xml                 Spring Boot 4.0.5 parent, Java 21, spring-ai 2.0.0 + the 3 diagrid-spring-ai starters; `-Ptracing` profile
+├── pom.xml                 Spring Boot 4.2.0 parent, Java 21, spring-ai 2.1.0 + the 3 diagrid-spring-ai starters; `-Ptracing` profile
 ├── .sdkmanrc               java=21.0.11-tem, maven=3.9.0
 ├── Makefile                run (pure) / run-dapr / run-ollama / run-conversation / run-dapr-conversation / jaeger / dapr-tracing / run-dapr-tracing / test-* / *-list
 ├── components/             kvstore (workflow actor store) + agent-registry + agent-memory (Redis) + llm (conversation.openai) + env secret store
