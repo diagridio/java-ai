@@ -234,8 +234,8 @@ Two more consequences of the design:
   A new auto-configuration class does nothing until it is listed there.
 - Configuration properties are `@ConfigurationProperties` **records** with null-normalising
   compact constructors that apply the defaults. Follow that shape; don't reach for `@Value`.
-- Dependency versions come from three BOMs imported in the parent — Spring Boot 4.0.5,
-  Spring AI 2.0.0, Dapr 1.18.0. Never pin a version in a module POM. Dependabot watches
+- Dependency versions come from three BOMs imported in the parent — Spring Boot 4.2.0,
+  Spring AI 2.1.0, Dapr 1.19.0. Never pin a version in a module POM. Dependabot watches
   `/diagrid-spring-ai` and the workflow actions daily and **ignores patch bumps**, so a patch
   upgrade is always a deliberate manual change.
 - Every published artifact bundles `LICENSE.md` into `META-INF` (BUSL-1.1, Diagrid-modified).
