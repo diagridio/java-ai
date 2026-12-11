@@ -5,8 +5,10 @@ Dapr Workflow — put it on the classpath, no other code required.
 
 For *how* the durable advisor attaches (and the "must build from the Spring-managed
 `ChatClient.Builder`" rule) and the durability model, see the
-[project README](../../README.md) — especially the **Wiring** and **Execution identity** sections.
-This doc is the short cookbook for defining an agent correctly.
+[project README](../../README.md) (especially the **Wiring** section) and
+[Execution identity](#execution-identity) below. This doc is the short cookbook for defining an
+agent correctly, followed by the starter's reference: [Execution identity](#execution-identity),
+[Agent registry](#agent-registry) and [Usage analytics](#usage-analytics).
 
 ## Defining a durable agent
 
@@ -35,7 +37,7 @@ class BookingAgent {
 ```
 
 **`@Bean ChatClient`** — durable *and* named per agent, `spring-ai.<beanName>.workflow` (the
-`.workflow` convention the Catalyst dashboard correlates by):
+`.workflow` convention the Diagrid dashboard correlates by):
 
 ```java
 @Bean
@@ -154,3 +156,275 @@ The `AgentRegistrar` and `AgentRecordFactory` beans are part of the starter — 
 - **The durable advisor is terminal.** It short-circuits the chain (runs just before the terminal
   `ChatModelCallAdvisor`), so any advisor ordered *after* it never runs — order yours *before* it.
   The library WARNs once about stranded advisors. See the root README's **Wiring** section.
+
+## Execution identity
+
+Every `ChatClient.call()` on the durable path schedules a **new** workflow
+instance under a fresh `UUID.randomUUID()`. There is **no** dedup, no content
+hashing, and no reattach-by-content: a retried or duplicated call is a new
+execution.
+
+**What durability still guarantees**
+
+- **Crash resume.** An in-flight workflow resumes from its history after a worker
+  restart; completed activities (finished LLM turns, completed tool calls) are
+  never re-executed. This is the core guarantee and is unchanged.
+
+**What it deliberately does not do**
+
+- **Reissue dedup.** If a client retries a call (a double-clicked submit, a
+  network retry), it starts a *second* workflow — both run. Idempotency of
+  retried side effects is the **tool author's** concern, and the library adds
+  **no** dedup of its own: a tool receives only its arguments, so make it
+  idempotent on a **business key in those arguments** (e.g. a booking reference,
+  or a caller-supplied idempotency token).
+
+**On a wait-budget timeout.** A call blocks only for
+`diagrid.spring-ai.completion-timeout`. If that elapses the workflow keeps running
+and the call throws a `DurableCallTimeoutException` carrying the instance id — the
+timeout is a *wait budget*, not a failure. To collect the result, schedule under
+an id **you own** and **repeat the same call** with that id: it re-attaches to the
+running instance and returns once ready (see *Choosing your own instance id*
+below). With a generated id there is no attach handle, so the run is recovered
+out-of-band — inspected (and its output read) via the **Diagrid dashboard** or the
+`dapr workflow` CLI using that id. The instance id and workflow name are also
+echoed on every **successful** response, in `ChatClientResponse.context()` and
+`ChatResponse.getMetadata()` under the keys `diagrid.spring-ai.instance-id` /
+`diagrid.spring-ai.workflow-name`, for correlation:
+
+```java
+String answer = null;
+while (answer == null) {
+  try {
+    answer = chatClient.prompt().user(msg)
+        .advisors(a -> a.param(DurableAdvisor.INSTANCE_ID_KEY, myId))  // an id you own
+        .call().content();
+  } catch (DurableCallTimeoutException e) {
+    log.warn("still running as {} — re-attaching", e.instanceId());    // loop: repeat with myId
+  }
+}
+```
+
+**Choosing your own instance id → retry / recovery (optional).** Omit the id and
+each call runs under a fresh random UUID (no dedup). Supply an
+id you own and it becomes an **attach handle**: a repeated call with the same id
+attaches to the existing instance instead of colliding with it. Set it as an
+advisor param; it is echoed back on the response under the same key:
+
+```java
+chatClient.prompt().user(msg)
+    .advisors(a -> a.param(DurableAdvisor.INSTANCE_ID_KEY, myId))
+    .call().content();
+```
+
+What a repeated call with the same id does — **same key, same run** (database
+semantics):
+
+| The instance is… | The repeated call… |
+|------------------|--------------------|
+| **running** | waits for it and returns its result |
+| **completed** | returns the recorded answer — no re-run |
+| **failed / terminated** | surfaces the recorded failure — no re-run (purge the id or use a new one to re-attempt) |
+| **absent** (never created, or purged / retention-expired) | runs fresh |
+
+This is how you recover a call that timed out or whose JVM restarted: keep the id,
+repeat the same `ChatClient` call, loop until it returns. Because the repeat is a
+normal successful call, the **whole advisor chain applies** — chat memory records
+the answer, etc. (Best-effort caveat: the memory advisor's request half also runs
+on the retry, so the user message appears twice around a failure — question,
+question, answer. Harmless to the model; app-level idempotency is the app's
+concern.)
+
+Supplied ids are **bearer handles**: anyone who presents the id attaches to the run
+(and reads its result). A caller-supplied id may be guessable, unlike a random
+UUID — so an app that exposes a retry endpoint should guard the id like a primary
+key. To re-run a spent id, purge it first via the injectable `DaprWorkflowClient`:
+
+```java
+daprWorkflowClient.purgeWorkflow(myId);  // then a fresh call with myId runs anew
+```
+
+> **On the contract.** The default (generated id) is a fresh id per run with no
+> reissue dedup. The caller-supplied-id attach is a small, deliberate superset for
+> recovery — and an interim one: these semantics are expected to move into the Dapr
+> runtime, so the library adds **no** new contract for them (no metadata keys, flags,
+> or policies — just a repeated client call).
+
+### Configuration
+
+Core durability properties (the `registry` sub-namespace has its own table under
+[Agent registry](#agent-registry); `retry` and `memory` are in the
+[project README](../../README.md)):
+
+| Property | Default | Meaning |
+|----------|---------|---------|
+| `diagrid.spring-ai.enabled` | `true` | make `ChatClient` calls durable at all |
+| `diagrid.spring-ai.completion-timeout` | `5m` | how long a call blocks on its workflow; if it elapses the call throws `DurableCallTimeoutException` while the workflow keeps running — inspect/recover it via Dapr tooling using the instance id (see above) |
+| `diagrid.spring-ai.max-iterations` | `20` | hard cap on LLM turns per call; the workflow fails if the model still requests tools past it (guards against a runaway tool loop — stock Spring AI's loop is unbounded) |
+
+By default each call runs under its own fresh instance id, so there is nothing to
+configure about dedup — there is none. A retry under a
+generated id is a new execution; make tool side effects idempotent on a business
+key (see the *Reissue dedup* note above). A retry under an id **you** supply attaches to the
+existing run instead — the recovery contract in *Choosing your own instance id*
+above.
+
+## Agent registry
+
+The starter publishes each agent to a Dapr state store so tooling like the
+Diagrid dashboard and other Dapr Agents can discover it. This is built into
+`diagrid-spring-ai-starter` (no separate dependency) and on by default — it works
+with no code changes; set `diagrid.spring-ai.registry.enabled=false` to turn it off.
+
+Each `ChatClient` **bean** is registered in two steps: a **thin record**
+(name, app id, model) is written **at startup** so the agent shows up
+immediately, and on its **first call** the record is **enriched** with the live
+system prompt and the tools actually advertised. Capturing the prompt/tools from
+a real call (rather than guessing at startup) keeps the record accurate without
+reflecting into Spring AI internals. A restart re-runs the thin write, but it
+carries the authored fields (`system_prompt`, `instructions`, `role`, `goal`)
+over from the stored record, so a prompt an earlier call recorded is not erased;
+everything else — timestamp, model, tools, workflow name — is refreshed from the
+new record. The record uses the canonical `dapr-agents`
+format — a per-agent key `agents:{team}:{name}` plus a team index
+`agents:{team}:_index`. The `type` is `DurableAgent` when the agent runs under
+the durability layer (the durable ChatClient advisor is on its chain), otherwise
+`Agent` — so a Dapr-backed agent shows up as such in the registry. A durable
+agent's record also carries `agent.metadata.workflow_name` (e.g.
+`spring-ai.weatherAssistant.workflow`), the explicit key tooling uses to
+correlate the agent with its workflows.
+
+Configure under `diagrid.spring-ai.registry`:
+
+| Property | Default | Meaning |
+|---|---|---|
+| `diagrid.spring-ai.registry.enabled` | `true` | register agents at all |
+| `diagrid.spring-ai.registry.statestore` | `agent-registry` | state store holding the registry — provided by a Diagrid project |
+| `diagrid.spring-ai.registry.team` | `default` | namespaces the registry keys |
+| `diagrid.spring-ai.registry.app-id` | `spring.application.name`, else `spring-ai-app` | app id recorded on each agent — **set it explicitly** (see note) |
+
+> **`app-id` must match your workload's ID** (in Diagrid, the ID the workload runs under, which
+> the CLI sets with `-a/--id` — `--app-id` is deprecated; on self-hosted Dapr, the sidecar's
+> `--app-id`), because tooling
+> correlates an agent to its app and workflows by it. There is no reliable way to read the app
+> id from inside the app, so it defaults to `spring.application.name` purely as a convenience for
+> apps that name the two the same — if yours differ, set `diagrid.spring-ai.registry.app-id` explicitly.
+
+> **The registry state store must use `keyPrefix: none`.** Otherwise Dapr's default
+> (`keyPrefix: appid`) prepends `<appId>||` to every key, siloing the registry per app so other
+> Dapr Agents can't discover it under the shared `agents:{team}:*` namespace. Diagrid's built-in
+> `agent-registry` component (the default) is already configured this way; on self-hosted Dapr,
+> create a dedicated component for it — do **not** reuse your durability/workflow store (that one is
+> app-scoped with `actorStateStore: true`):
+>
+> ```yaml
+> apiVersion: dapr.io/v1alpha1
+> kind: Component
+> metadata:
+>   name: agent-registry
+> spec:
+>   type: state.redis
+>   version: v1
+>   metadata:
+>     - name: redisHost
+>       value: localhost:6379
+>     - name: keyPrefix
+>       value: none
+> ```
+
+### Identity and limitations
+
+An agent's name is the **`ChatClient` bean name**. This is deliberate (no
+annotations, no stack inspection), and it has limits worth knowing:
+
+- **Only ChatClients that are Spring beans are registered.** A `ChatClient`
+  built inline inside a service (not exposed as a bean) is invisible to the
+  registry — expose it as a `@Bean` to give it an identity.
+- **The name is the bean name**, so name your beans meaningfully
+  (`weatherAssistant`, `itineraryFormatter`).
+- **A single shared `ChatClient` bean is one agent**, even if used for several
+  logical roles.
+- **The system prompt and request-scoped tools are filled on first call**, not at
+  startup — an agent is present from boot but its prompt and per-agent
+  (`.defaultTools(...)`) tools appear only after it is used. A durable agent's
+  global `@Tool` beans, which it advertises to every call, are listed from startup
+  (they're known then); a request-scoped tool wins over a same-named global.
+- **An edited system prompt stays stale until the agent's next call.** Because the
+  startup write preserves the stored prompt rather than re-reading it, changing
+  `defaultSystem(...)` and restarting keeps showing the previous prompt. The next
+  call overwrites it. This is the trade for not reading `ChatClient` internals at
+  startup: a restart cannot lose the prompt, but it cannot refresh it either.
+- **A resumed workflow does not re-register.** Recovery after a crash runs on the
+  workflow worker, with no `ChatClient` call, so nothing enriches the record from
+  there.
+- **Only `.call()` is covered**, not `.stream()`.
+- A registry write never breaks a call: failures are logged and swallowed.
+
+## Usage analytics
+
+The starter reports anonymous usage events to two services, [Scarf](https://scarf.sh) and
+[Reo](https://www.reo.dev). Maven Central publishes aggregate download counts only, so these events
+show which package versions run on which platforms. Both services derive coarse company and
+location information from the request IP. How they handle that data is described in
+[Scarf's privacy policy](https://about.scarf.sh/privacy-policy) and
+[Reo's privacy policy](https://www.reo.dev/privacy-policy).
+
+The starter sends one event to each service when the durable `ChatClient` auto-configuration
+activates, once per package per process. Because it is one event per process, a Kubernetes
+deployment produces one event per replica per restart: the numbers count process starts, not
+deployments or users.
+
+**What is sent:** the package name and version, the operating system, architecture and JVM
+version, the agent framework and the installed version of its library, and `kind=agent`. Nothing
+else: no application data, configuration, app IDs, prompts, hostnames or file paths.
+
+| | Scarf | Reo |
+|---|---|---|
+| Fields | `package`, `version`, `os`, `arch`, `java_version`, `target`, `ci`, `kind`, `framework`, `framework_version` | `activity_type=maven_runtime`, `product`, `version`, `jvm`, `platform`, `arch`, `kind`, `framework`, `framework_version` |
+| `target` and `ci` | sent | not sent |
+
+`target` says whether the process points at Diagrid or at a plain Dapr sidecar. `ci` says whether
+a CI variable is set.
+
+**When Reo is skipped:** Reo is not contacted from Kubernetes, from CI, or when the application
+points at Diagrid. Scarf is still contacted in those cases, so the two services report different
+totals. Reo is skipped when any of these is true:
+
+- you opt out (see below)
+- `KUBERNETES_SERVICE_HOST` is set
+- the Dapr gRPC or HTTP endpoint is a host under `diagrid.io`, or a Dapr API token is set. The
+  starter reads these from the `DAPR_GRPC_ENDPOINT`, `DAPR_HTTP_ENDPOINT` and `DAPR_API_TOKEN`
+  environment variables and from Spring configuration, including the Dapr Spring Boot starter's
+  `dapr.client.grpc-endpoint`, `dapr.client.http-endpoint` and `dapr.client.api-token` properties
+- a Dapr endpoint is set but can't be parsed
+- a CI variable is set, such as `CI`, `GITHUB_ACTIONS` or `GITLAB_CI`
+
+**It never gets in the way:** each request is dispatched asynchronously on a background daemon
+thread with a one second timeout, every failure is swallowed, and the calling thread never waits.
+Blocked egress and air-gapped clusters behave normally. Nothing is written to your application's
+output; a `DEBUG` line on the `io.diagrid.springai.durable.boot.UsageAnalytics` logger records
+whether each event was sent, skipped, or failed, for operators who want to confirm an opt-out.
+
+To opt out of both services, set the Spring property, which removes the reporting bean and works
+per profile:
+
+```yaml
+diagrid:
+  spring-ai:
+    analytics:
+      enabled: false
+```
+
+Or set any of these environment variables to `1`, `true`, `yes`, or `on` (case-insensitive) before
+starting your application:
+
+```bash
+export DO_NOT_TRACK=1
+# or
+export SCARF_NO_ANALYTICS=1
+# or
+export DIAGRID_NO_ANALYTICS=1
+```
+
+Either switch alone is enough. A value of `0`, `false`, or an empty string does not opt out. The
+endpoints are fixed at build time and are not configurable.
