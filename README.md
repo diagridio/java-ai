@@ -3,9 +3,9 @@
 [![build](https://github.com/diagridio/java-ai/actions/workflows/build.yml/badge.svg)](https://github.com/diagridio/java-ai/actions/workflows/build.yml)
 [![Maven Central](https://img.shields.io/maven-central/v/io.diagrid/diagrid-spring-ai-starter)](https://central.sonatype.com/artifact/io.diagrid/diagrid-spring-ai-starter)
 
-Durable execution for Spring AI agents: `ChatClient` calls, tool calls and chat memory made
+Durable execution for Spring AI agents: `ChatClient` calls and tool calls made
 crash-proof by [Dapr Workflows](https://docs.dapr.io/developing-applications/building-blocks/workflow/)
-on [Diagrid](https://docs.diagrid.io).
+on [Diagrid](https://docs.diagrid.io), with chat memory kept in a Dapr state store.
 
 > **Status:** Early development. APIs and module layout are not yet stable.
 
