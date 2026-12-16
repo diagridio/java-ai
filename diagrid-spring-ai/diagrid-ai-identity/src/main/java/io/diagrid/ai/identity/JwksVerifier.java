@@ -3,16 +3,24 @@ package io.diagrid.ai.identity;
 import com.nimbusds.jose.JOSEException;
 import com.nimbusds.jose.JOSEObject;
 import com.nimbusds.jose.JOSEObjectType;
+import com.nimbusds.jose.Algorithm;
 import com.nimbusds.jose.JWSAlgorithm;
+import com.nimbusds.jose.JWSHeader;
 import com.nimbusds.jose.KeySourceException;
+import com.nimbusds.jose.jwk.AsymmetricJWK;
+import com.nimbusds.jose.jwk.Curve;
+import com.nimbusds.jose.jwk.ECKey;
+import com.nimbusds.jose.jwk.JWK;
 import com.nimbusds.jose.jwk.JWKMatcher;
 import com.nimbusds.jose.jwk.JWKSelector;
+import com.nimbusds.jose.jwk.KeyType;
+import com.nimbusds.jose.jwk.KeyUse;
 import com.nimbusds.jose.jwk.source.JWKSource;
 import com.nimbusds.jose.jwk.source.JWKSourceBuilder;
 import com.nimbusds.jose.proc.BadJOSEException;
 import com.nimbusds.jose.proc.BadJWSException;
 import com.nimbusds.jose.proc.DefaultJOSEObjectTypeVerifier;
-import com.nimbusds.jose.proc.JWSVerificationKeySelector;
+import com.nimbusds.jose.proc.JWSKeySelector;
 import com.nimbusds.jose.proc.SecurityContext;
 import com.nimbusds.jose.util.Base64URL;
 import com.nimbusds.jose.util.JSONObjectUtils;
@@ -24,15 +32,20 @@ import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
 import java.net.MalformedURLException;
 import java.net.URI;
+import java.security.Key;
 import java.text.ParseException;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
 
@@ -65,12 +78,34 @@ public final class JwksVerifier implements TokenVerifier {
   /** How long a fetched key set is served before it is refreshed. */
   static final int JWKS_CACHE_LIFETIME_SECONDS = 300;
 
+  /** The algorithms an RSA key may verify: PKCS#1 v1.5 and PSS, each at SHA-256, -384 and -512. */
+  private static final Set<JWSAlgorithm> RSA_ALGORITHMS = Set.of(
+      JWSAlgorithm.RS256, JWSAlgorithm.RS384, JWSAlgorithm.RS512,
+      JWSAlgorithm.PS256, JWSAlgorithm.PS384, JWSAlgorithm.PS512);
+
+  /** The one algorithm each NIST curve may verify; any other curve (secp256k1, say) verifies nothing. */
+  private static final Map<Curve, Set<JWSAlgorithm>> EC_ALGORITHMS_BY_CURVE = Map.of(
+      Curve.P_256, Set.of(JWSAlgorithm.ES256),
+      Curve.P_384, Set.of(JWSAlgorithm.ES384),
+      Curve.P_521, Set.of(JWSAlgorithm.ES512));
+
   /**
-   * The only signature algorithms accepted. An allowlist, not a denylist: a token asking to be
-   * verified with {@code HS256} or served as an unsecured JWT is rejected before any key is
-   * consulted, which is what closes the algorithm-confusion attack.
+   * Which algorithms a published key may verify, by key type. This is the single place that decides
+   * it: a key type with no entry verifies nothing, and a new one (ML-DSA under {@code AKP}) is one
+   * more entry. Every algorithm Sentry can be configured to sign with fits one of these keys.
    */
-  static final Set<JWSAlgorithm> ALLOWED_ALGORITHMS = Set.of(JWSAlgorithm.RS256, JWSAlgorithm.ES256);
+  private static final Map<KeyType, Function<JWK, Set<JWSAlgorithm>>> ALGORITHMS_BY_KEY_TYPE = Map.of(
+      KeyType.RSA, key -> RSA_ALGORITHMS,
+      KeyType.EC, key -> EC_ALGORITHMS_BY_CURVE.getOrDefault(((ECKey) key).getCurve(), Set.of()));
+
+  /**
+   * Every signature algorithm some key type accepts. An allowlist, not a denylist: a token asking to
+   * be verified with {@code HS256}, {@code EdDSA} or as an unsecured JWT is rejected before any key
+   * is consulted, which is what closes the algorithm-confusion attack. Passing this check is not
+   * enough on its own: the key the token names must also fit the algorithm (see
+   * {@link #algorithmsFor(JWK)}).
+   */
+  static final Set<JWSAlgorithm> ALLOWED_ALGORITHMS = allAlgorithms();
 
   /**
    * The RFC 9068 access-token type dp-Sentry stamps on the user token.
@@ -287,6 +322,8 @@ public final class JwksVerifier implements TokenVerifier {
     } catch (BadJWSException e) {
       throw new TokenVerificationException(
           OAuthErrorCodes.INVALID_SIGNATURE, "signature verification failed", e);
+    } catch (KeyAlgorithmMismatchException e) {
+      throw new TokenVerificationException(OAuthErrorCodes.INVALID_TOKEN, e.getMessage(), e);
     } catch (BadJOSEException e) {
       // Nimbus reports "no key matched" this way; the credential may be fine and our key set stale.
       throw new VerifierNotReadyException("no published signing key matches the token", e);
@@ -434,7 +471,7 @@ public final class JwksVerifier implements TokenVerifier {
 
   private static ConfigurableJWTProcessor<SecurityContext> processorFor(JWKSource<SecurityContext> source) {
     ConfigurableJWTProcessor<SecurityContext> processor = new DefaultJWTProcessor<>();
-    processor.setJWSKeySelector(new JWSVerificationKeySelector<>(ALLOWED_ALGORITHMS, source));
+    processor.setJWSKeySelector(new KeyTypeAlgorithmSelector(source));
     // Accept `JWT`, `at+jwt` and an absent `typ`, matching what the other SDKs accept.
     processor.setJWSTypeVerifier(
         new DefaultJOSEObjectTypeVerifier<>(JOSEObjectType.JWT, AT_JWT, null));
@@ -442,6 +479,82 @@ public final class JwksVerifier implements TokenVerifier {
     // cannot. Leaving this unset would silently re-enable its default expiry check.
     processor.setJWTClaimsSetVerifier((claims, context) -> { });
     return processor;
+  }
+
+  /**
+   * The algorithms {@code key} may verify: those its type and curve allow, narrowed to the key's own
+   * {@code alg} when it publishes one.
+   *
+   * @param key a published key
+   * @return the algorithms the key may verify; empty when it may verify none
+   */
+  static Set<JWSAlgorithm> algorithmsFor(JWK key) {
+    Function<JWK, Set<JWSAlgorithm>> byType = ALGORITHMS_BY_KEY_TYPE.get(key.getKeyType());
+    Set<JWSAlgorithm> fitting = byType == null ? Set.of() : byType.apply(key);
+    Algorithm pinned = key.getAlgorithm();
+    if (pinned == null) {
+      return fitting;
+    }
+    JWSAlgorithm pinnedJws = JWSAlgorithm.parse(pinned.getName());
+    return fitting.contains(pinnedJws) ? Set.of(pinnedJws) : Set.of();
+  }
+
+  private static Set<JWSAlgorithm> allAlgorithms() {
+    Set<JWSAlgorithm> all = new HashSet<>(RSA_ALGORITHMS);
+    EC_ALGORITHMS_BY_CURVE.values().forEach(all::addAll);
+    return Set.copyOf(all);
+  }
+
+  /**
+   * Picks the keys the token's {@code kid} names, then keeps only those that fit the token's
+   * algorithm, so the algorithm a token may use follows from the key rather than from a fixed list.
+   *
+   * <p>A token whose {@code kid} names a key that exists but does not fit (an {@code ES256} header on
+   * an RSA key, or on a P-384 key) is an invalid token, reported apart from a {@code kid} nobody
+   * published, which may only mean the cached key set is stale.
+   */
+  private static final class KeyTypeAlgorithmSelector implements JWSKeySelector<SecurityContext> {
+
+    private final JWKSource<SecurityContext> source;
+
+    KeyTypeAlgorithmSelector(JWKSource<SecurityContext> source) {
+      this.source = source;
+    }
+
+    @Override
+    public List<Key> selectJWSKeys(JWSHeader header, SecurityContext context) throws KeySourceException {
+      JWSAlgorithm algorithm = header.getAlgorithm();
+      JWKMatcher matcher = new JWKMatcher.Builder()
+          .keyID(header.getKeyID())
+          .keyUses(KeyUse.SIGNATURE, null)
+          .build();
+      List<JWK> named = source.get(new JWKSelector(matcher), context);
+      List<Key> keys = new ArrayList<>();
+      for (JWK jwk : named) {
+        if (jwk instanceof AsymmetricJWK asymmetric && algorithmsFor(jwk).contains(algorithm)) {
+          try {
+            keys.add(asymmetric.toPublicKey());
+          } catch (JOSEException e) {
+            throw new KeySourceException("published key " + jwk.getKeyID() + " is unusable", e);
+          }
+        }
+      }
+      if (keys.isEmpty() && !named.isEmpty()) {
+        throw new KeyAlgorithmMismatchException(
+            "signature algorithm " + algorithm.getName() + " does not fit the key the token names");
+      }
+      return keys;
+    }
+  }
+
+  /** The token's {@code kid} names a published key, but the key cannot verify the token's algorithm. */
+  private static final class KeyAlgorithmMismatchException extends KeySourceException {
+
+    private static final long serialVersionUID = 1L;
+
+    KeyAlgorithmMismatchException(String message) {
+      super(message);
+    }
   }
 
   private static Instant toInstant(Date date) {
