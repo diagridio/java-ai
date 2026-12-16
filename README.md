@@ -472,8 +472,10 @@ app pinned is ignored, so a pinned issuer is never verified against a foreign
 issuer's key set.
 
 Signatures are checked against the issuer's published keys, cached for 300
-seconds; only `RS256` and `ES256` are accepted, and `exp`, `iss` and `sub` are
-required, with 120 seconds of clock skew allowed. Claims are checked in one fixed
+seconds. The algorithm must fit the key the token names: `RS256`–`RS512` or
+`PS256`–`PS512` for an RSA key, and `ES256`, `ES384` or `ES512` for a P-256, P-384
+or P-521 key. A key that publishes its own `alg` accepts only that algorithm. `exp`,
+`iss` and `sub` are required, with 120 seconds of clock skew allowed. Claims are checked in one fixed
 order — required claims, then lifetime, then `iss`, then `aud` — so a token with
 two defects at once reports the same code in every SDK. A key set the issuer
 rotates is picked up on the first token that needs it, not when the cache next
