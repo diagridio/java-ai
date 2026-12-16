@@ -98,7 +98,8 @@ while (answer == null) {
 
 Because the successful repeat runs the full advisor chain, chat memory records the answer as usual.
 (Best-effort: the memory advisor also re-records the user message on the retry, so a failed-then-
-retried turn shows the question twice — harmless.) To re-run a spent id, purge it first via the
+retried turn shows the question twice — harmless. The memory save is not yet part of the workflow:
+it runs in your app after the workflow returns, so a crash between the two loses the turn from memory.) To re-run a spent id, purge it first via the
 injectable `DaprWorkflowClient`: `daprWorkflowClient.purgeWorkflow(myId)`. With a generated id (none
 supplied) there's no attach handle — inspect the still-running run via the Diagrid dashboard or
 `dapr workflow` CLI using the id from the exception.
@@ -233,7 +234,9 @@ normal successful call, the **whole advisor chain applies** — chat memory reco
 the answer, etc. (Best-effort caveat: the memory advisor's request half also runs
 on the retry, so the user message appears twice around a failure — question,
 question, answer. Harmless to the model; app-level idempotency is the app's
-concern.)
+concern. The memory save runs in your app after the workflow returns, not inside
+it, so a crash between the two loses that turn from memory — see
+[Chat memory](../../README.md#chat-memory).)
 
 Supplied ids are **bearer handles**: anyone who presents the id attaches to the run
 (and reads its result). A caller-supplied id may be guessable, unlike a random
