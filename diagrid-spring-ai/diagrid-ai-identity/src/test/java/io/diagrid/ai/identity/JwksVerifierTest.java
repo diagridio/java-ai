@@ -2,6 +2,7 @@ package io.diagrid.ai.identity;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.nimbusds.jose.JOSEException;
 import com.nimbusds.jose.JWSAlgorithm;
@@ -340,6 +341,25 @@ class JwksVerifierTest {
     assertEquals(
         Set.of("RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512"),
         JwksVerifier.ALLOWED_ALGORITHMS.stream().map(JWSAlgorithm::getName).collect(Collectors.toSet()));
+  }
+
+  @Test
+  @DisplayName("the algorithm allowlist is built from the key-type table alone")
+  void algorithmAllowlistIsTheKeyTypeTableUnion() {
+    Set<JWSAlgorithm> union = JwksVerifier.ALGORITHMS_BY_KEY_TYPE.values().stream()
+        .flatMap(entry -> entry.all().stream())
+        .collect(Collectors.toSet());
+
+    assertEquals(union, JwksVerifier.ALLOWED_ALGORITHMS);
+  }
+
+  @Test
+  @DisplayName("a key never fits an algorithm outside its key type's full set")
+  void keyAlgorithmsStayWithinTheirKeyTypeSet() {
+    for (JWK key : List.of(rsaKey, p256Key, p384Key, p521Key)) {
+      Set<JWSAlgorithm> all = JwksVerifier.ALGORITHMS_BY_KEY_TYPE.get(key.getKeyType()).all();
+      assertTrue(all.containsAll(JwksVerifier.algorithmsFor(key)), key.getKeyID());
+    }
   }
 
   /** Keys published without an {@code alg}, so only their type and curve decide what they verify. */

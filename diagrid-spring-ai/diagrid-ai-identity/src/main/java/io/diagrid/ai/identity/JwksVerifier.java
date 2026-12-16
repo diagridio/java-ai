@@ -36,6 +36,7 @@ import java.security.Key;
 import java.text.ParseException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashSet;
@@ -90,13 +91,31 @@ public final class JwksVerifier implements TokenVerifier {
       Curve.P_521, Set.of(JWSAlgorithm.ES512));
 
   /**
-   * Which algorithms a published key may verify, by key type. This is the single place that decides
-   * it: a key type with no entry verifies nothing, and a new one (ML-DSA under {@code AKP}) is one
-   * more entry. Every algorithm Sentry can be configured to sign with fits one of these keys.
+   * The algorithms one key type may verify: every one the type can ever verify, and the subset a
+   * particular key of that type may (an EC key verifies only its own curve's algorithm).
+   *
+   * @param all every algorithm some key of this type may verify
+   * @param forKey the algorithms one key of this type may verify, always a subset of {@code all}
    */
-  private static final Map<KeyType, Function<JWK, Set<JWSAlgorithm>>> ALGORITHMS_BY_KEY_TYPE = Map.of(
-      KeyType.RSA, key -> RSA_ALGORITHMS,
-      KeyType.EC, key -> EC_ALGORITHMS_BY_CURVE.getOrDefault(((ECKey) key).getCurve(), Set.of()));
+  record KeyTypeAlgorithms(Set<JWSAlgorithm> all, Function<JWK, Set<JWSAlgorithm>> forKey) {
+
+    /** A key type whose every key may verify every one of {@code all}. */
+    static KeyTypeAlgorithms of(Set<JWSAlgorithm> all) {
+      return new KeyTypeAlgorithms(all, key -> all);
+    }
+  }
+
+  /**
+   * Which algorithms a published key may verify, by key type. This is the single place that decides
+   * it: a key type with no entry verifies nothing, the token allowlist
+   * ({@link #ALLOWED_ALGORITHMS}) is built from it, and a new key type (ML-DSA under {@code AKP}) is
+   * one more entry. Every algorithm Sentry can be configured to sign with fits one of these keys.
+   */
+  static final Map<KeyType, KeyTypeAlgorithms> ALGORITHMS_BY_KEY_TYPE = Map.of(
+      KeyType.RSA, KeyTypeAlgorithms.of(RSA_ALGORITHMS),
+      KeyType.EC, new KeyTypeAlgorithms(
+          union(EC_ALGORITHMS_BY_CURVE.values()),
+          key -> EC_ALGORITHMS_BY_CURVE.getOrDefault(((ECKey) key).getCurve(), Set.of())));
 
   /**
    * Every signature algorithm some key type accepts. An allowlist, not a denylist: a token asking to
@@ -105,7 +124,8 @@ public final class JwksVerifier implements TokenVerifier {
    * enough on its own: the key the token names must also fit the algorithm (see
    * {@link #algorithmsFor(JWK)}).
    */
-  static final Set<JWSAlgorithm> ALLOWED_ALGORITHMS = allAlgorithms();
+  static final Set<JWSAlgorithm> ALLOWED_ALGORITHMS = union(
+      ALGORITHMS_BY_KEY_TYPE.values().stream().map(KeyTypeAlgorithms::all).toList());
 
   /**
    * The RFC 9068 access-token type dp-Sentry stamps on the user token.
@@ -489,8 +509,8 @@ public final class JwksVerifier implements TokenVerifier {
    * @return the algorithms the key may verify; empty when it may verify none
    */
   static Set<JWSAlgorithm> algorithmsFor(JWK key) {
-    Function<JWK, Set<JWSAlgorithm>> byType = ALGORITHMS_BY_KEY_TYPE.get(key.getKeyType());
-    Set<JWSAlgorithm> fitting = byType == null ? Set.of() : byType.apply(key);
+    KeyTypeAlgorithms byType = ALGORITHMS_BY_KEY_TYPE.get(key.getKeyType());
+    Set<JWSAlgorithm> fitting = byType == null ? Set.of() : byType.forKey().apply(key);
     Algorithm pinned = key.getAlgorithm();
     if (pinned == null) {
       return fitting;
@@ -499,9 +519,9 @@ public final class JwksVerifier implements TokenVerifier {
     return fitting.contains(pinnedJws) ? Set.of(pinnedJws) : Set.of();
   }
 
-  private static Set<JWSAlgorithm> allAlgorithms() {
-    Set<JWSAlgorithm> all = new HashSet<>(RSA_ALGORITHMS);
-    EC_ALGORITHMS_BY_CURVE.values().forEach(all::addAll);
+  private static Set<JWSAlgorithm> union(Collection<Set<JWSAlgorithm>> sets) {
+    Set<JWSAlgorithm> all = new HashSet<>();
+    sets.forEach(all::addAll);
     return Set.copyOf(all);
   }
 
